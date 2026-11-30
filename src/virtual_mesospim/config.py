@@ -58,6 +58,8 @@ class MosaicConfig:
     positions_zyx: Optional[tuple[tuple[int, int, int], ...]] = None
     row_direction: int = 1
     col_direction: int = 1
+    flip_x: bool = False  # mirror pixels inside each tile, not tile positions
+    flip_y: bool = False
     gzip_level: int = 0  # 0: raw bytes; 1..9: gzip codec
     cache_chunks: int = 8  # bounded in-memory LRU, never written to disk
     max_concurrent_chunks: int = 4
@@ -87,6 +89,8 @@ class MosaicConfig:
             raise ValueError("blend must be first, last, or feather")
         if self.row_direction not in (-1, 1) or self.col_direction not in (-1, 1):
             raise ValueError("row_direction and col_direction must be +1 or -1")
+        if type(self.flip_x) is not bool or type(self.flip_y) is not bool:
+            raise ValueError("flip_x and flip_y must be booleans")
         if self.positions_zyx is not None:
             if len(self.positions_zyx) != len(self.tiles):
                 raise ValueError("positions_zyx must contain one position per tile")

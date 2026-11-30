@@ -306,6 +306,9 @@ The implementation uses consistent half-away-from-zero rounding. `row_direction`
 and `col_direction` can be `+1` or `-1`; negative positions are internally
 normalized to non-negative voxel positions. Positioning is **not**
 inferred from MesoSPIM stage metadata.
+These direction fields apply **only when `positions_zyx` is absent**. In a
+manifest with explicit positions, changing them has no effect; neither field
+flips the pixels within a tile.
 
 Physical stage translations from the tile metadata are intentionally **not**
 serialized into the virtual OME metadata: the Neuroglancer zarr driver stops
@@ -320,9 +323,13 @@ level 0 physical units to each level's pixel coordinates and rounds to the
 nearest voxel. This means coarser-level mosaics may differ by ±1 voxel along
 seams. Actual pixel resampling/subpixel registration is outside this version.
 
-**Note:** This method keeps each tile's pixels as acquired. It does not
-rotate/flip tiles, correct laser-dependent gain differences, estimate tile
-transformations, or run an image registration algorithm.
+For per-tile pixel orientation, set `"flip_y": true` to flip every tile
+vertically and/or `"flip_x": true` to flip every tile horizontally. Both
+default to `false` for older manifests. This mirrors the pixels at each
+resolution level before blending without changing tile origins or source data;
+it works with explicit positions and the automatic grid. The Flask alignment
+viewer offers buttons for these flags. Tile rotation, estimated transforms
+and image registration are not implemented.
 
 ## 7. Blending
 

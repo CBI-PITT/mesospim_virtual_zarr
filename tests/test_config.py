@@ -37,6 +37,7 @@ def test_multichannel_expansion(tmp_path):
         "rows": 2, "cols": 2, "overlap_yx": [0.035, 0.04],
         "positions_zyx": [[0, 0, 0], [1, 2, 3], [4, 5, 6], [7, 8, 9]],
         "name": "My mosaic", "mount_path": "stitched.ome.zarr",
+        "flip_y": True, "flip_x": False,
     }
     configs = load_mosaic_configs(write_manifest(tmp_path, cfg))
     assert [c.channel for c in configs] == ["Ch488", "Ch561"]
@@ -47,6 +48,18 @@ def test_multichannel_expansion(tmp_path):
     assert configs[1].positions_zyx[3] == (7, 8, 9)
     assert all(len(c.tiles) == 4 for c in configs)
     assert configs[0].mount_path == "stitched.ome.zarr"
+    assert all(c.flip_y and not c.flip_x for c in configs)
+
+
+def test_flip_flags_default_off_and_validate_boolean(tmp_path):
+    tiles = [f"/d/Tile{i}.ome.zarr" for i in range(4)]
+    assert not load_mosaic_configs(write_manifest(tmp_path, {
+        "tiles": tiles, "rows": 2, "cols": 2,
+    }))[0].flip_y
+    with pytest.raises(ValueError, match="flip_x and flip_y must be booleans"):
+        load_mosaic_configs(write_manifest(tmp_path, {
+            "tiles": tiles, "rows": 2, "cols": 2, "flip_y": -1,
+        }))
 
 
 def test_multichannel_without_top_level_name(tmp_path):

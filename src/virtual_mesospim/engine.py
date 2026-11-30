@@ -383,7 +383,19 @@ class VirtualMosaic:
                               zip(intersection_start, intersection_end, out_start))
             src_slice = tuple(slice(a - ts, b - ts) for a, b, ts in
                               zip(intersection_start, intersection_end, tile_start))
-            patch = np.asarray(source[src_slice])
+            # Address the opposite side of the *same tile* before reversing
+            # the patch. Flipping only a requested chunk would introduce seams.
+            read_slice = list(src_slice)
+            for axis, flipped in ((self.ndim - 2, self.config.flip_y),
+                                  (self.ndim - 1, self.config.flip_x)):
+                if flipped:
+                    read_slice[axis] = slice(tile_shape_i[axis] - src_slice[axis].stop,
+                                             tile_shape_i[axis] - src_slice[axis].start)
+            patch = np.asarray(source[tuple(read_slice)])
+            if self.config.flip_y:
+                patch = np.flip(patch, axis=-2)
+            if self.config.flip_x:
+                patch = np.flip(patch, axis=-1)
             expected_shape = tuple(b-a for a, b in zip(intersection_start, intersection_end))
             if patch.shape != expected_shape:
                 raise ValueError(f"Tile {tile_index} returned wrong patch shape: {patch.shape} != {expected_shape}")

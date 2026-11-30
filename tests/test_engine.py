@@ -101,6 +101,46 @@ def test_negative_directions_and_scale_only_transforms():
     assert transforms == [{'type':'scale','scale':[1,1,1,1,1]}]
 
 
+@pytest.mark.parametrize('flip_y, flip_x', [(True, False), (False, True), (True, True)])
+def test_flip_pixels_with_explicit_positions_across_chunks_and_levels(flip_y, flip_x):
+    groups = make_groups(shape=(1, 1, 2, 4, 6), multiscale=True)
+    original = []
+    for tile_index, group in enumerate(groups):
+        for level_index in ('0', '1'):
+            array = group.arrays[level_index].data
+            yy, xx = np.indices(array.shape[-2:])
+            array[...] = tile_index * 100 + yy * 10 + xx
+        original.append([group.arrays[level].data.copy() for level in ('0', '1')])
+
+    positions = ((0, 0, 0), (0, 4, 0), (0, 0, 6), (0, 4, 6))
+    mosaic = build(groups, positions_zyx=positions, overlap_yx=(0, 0),
+                   chunk_shape_zyx=(2, 3, 4), flip_y=flip_y, flip_x=flip_x,
+                   row_direction=-1, col_direction=-1)
+    for level_index, (tile_h, tile_w) in enumerate(((4, 6), (2, 3))):
+        level = mosaic.levels[level_index]
+        assert level.origins_zyx[0] == (0, 0, 0)  # directions cannot override positions
+        full = np.zeros(level.shape, dtype=np.uint16)
+        for z in range(0, level.shape[-3], level.chunk_shape[-3]):
+            for y in range(0, level.shape[-2], level.chunk_shape[-2]):
+                for x in range(0, level.shape[-1], level.chunk_shape[-1]):
+                    chunk = mosaic.compose_chunk(level_index, (
+                        0, 0, z // level.chunk_shape[-3], y // 3, x // 4))
+                    depth = min(level.chunk_shape[-3], level.shape[-3] - z)
+                    h = min(3, level.shape[-2] - y)
+                    w = min(4, level.shape[-1] - x)
+                    full[..., z:z+depth, y:y+h, x:x+w] = chunk[..., :depth, :h, :w]
+        for i, source_levels in enumerate(original):
+            expected = source_levels[level_index]
+            if flip_y:
+                expected = expected[..., ::-1, :]
+            if flip_x:
+                expected = expected[..., ::-1]
+            y, x = (i % 2) * tile_h, (i // 2) * tile_w
+            np.testing.assert_array_equal(full[..., y:y+tile_h, x:x+tile_w], expected)
+            np.testing.assert_array_equal(groups[i].arrays[str(level_index)].data,
+                                          source_levels[level_index])
+
+
 def test_explicit_z_positions_and_gaps():
     m = build(positions_zyx=((0,0,0), (1,8,0), (0,0,8), (1,8,8)),
               chunk_shape_zyx=(4,16,16))
