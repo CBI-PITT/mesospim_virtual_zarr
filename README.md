@@ -1,8 +1,9 @@
 # MesoSPIM virtual OME-Zarr v3 mosaic (prototype v0.1)
 
-This is a **read-only virtual image** of original **OME-Zarr 0.4 / Zarr v2 tile
-stores**, exposed as an **OME-Zarr 0.5 / Zarr v3** namespace over HTTP or in
-Python. An optional exporter streams the stitched image into an Imaris file.
+This is a **read-only virtual image** of original **OME-Zarr 0.4 / Zarr v2 or
+OME-Zarr 0.5 / Zarr v3 tile stores**, exposed as an **OME-Zarr 0.5 / Zarr v3**
+namespace over HTTP or in Python. A mosaic may also mix compatible v2 and v3
+tiles. An optional exporter streams the stitched image into an Imaris file.
 The source Zarr tile files are never modified; output chunks are assembled in RAM.
 
 It includes:
@@ -22,7 +23,7 @@ It includes:
 - `uint16` input preserved as `uint16` output, including for feather blending
 - Full-size, zero-padded Zarr v3 edge chunks and standard default chunk keys
 - Optional per-chunk gzip compression, in-memory LRU and limited HTTP concurrency
-- Tests, including an optional real-Zarr v2 → v3 integration test
+- Tests, including real v2 and sharded v3 source → virtual v3 integration tests
 
 ## 1. Install
 
@@ -35,18 +36,19 @@ python -m pip install -e '.[test]'
 If using micromamba / conda, activate your environment, and run the same
 `pip install -e '.[test]'` command. Tested logic is Python 3.10+ compatible.
 
-**Note:** On Python 3.10, installation uses Zarr-Python **2.18.x** to read the
-original Zarr v2 tiles (including Blosc-compressed tiles). The Zarr 3.0.0a5
-pre-release has a bug decoding compressed v2 tiles. Python 3.11+ uses stable
-Zarr-Python **3.x**. Serving and Imaris export work with either version;
-the optional `VirtualZarrV3Store` Python adapter shown in section 5 requires
-Zarr 3.1+ and therefore Python 3.11+.
+**Note:** Python 3.11+ installs Zarr-Python **3.1+** and can read both Zarr v2
+and v3 source tiles, including compressed and sharded v3 arrays. Python 3.10
+installs Zarr-Python **2.18.x** and supports v2 source tiles only. Serving and
+Imaris export work with either installation for supported inputs; the optional
+`VirtualZarrV3Store` Python adapter shown in section 5 requires Zarr 3.1+.
 
 ## 2. Describe the source tiles
 
 Edit `examples/mosaic.example.json` with your actual paths, which must point to
-**individual tile OME-Zarr roots** containing `.zgroup` and `.zattrs` (usually
-`Mag4_TileNN_...ome.zarr`), not to the enclosing directory.
+**individual tile OME-Zarr roots** containing `.zgroup` and `.zattrs` (v2) or
+`zarr.json` with `attributes.ome.multiscales` (v3), usually named
+`Mag4_TileNN_...ome.zarr`. Do not point to the enclosing directory, which may
+also contain a `zarr.json` but is not itself a tile image.
 
 The sample is a **3-row × 2-column** grid:
 
@@ -355,8 +357,8 @@ hundreds of MiB plus the original Zarr chunk read cache and tile data.
 Adjust `max_concurrent_chunks` according to SLURM memory limits.
 
 `gzip_level: 1-9` uses the standard Zarr v3 `gzip` codec. `0` means raw `bytes`
-codec; raw is fast but uses greater network bandwidth. The source Zarr v2
-compressor is decoded by Zarr-Python when reading input.
+codec; raw is fast but uses greater network bandwidth. Zarr-Python decodes
+source v2 compressors and v3 codecs (including sharded Blosc) when reading input.
 
 No chunks are persisted. `cache_chunks` is a bounded RAM-only LRU; restart the
 server to clear it. Zero disables this cache. If you change a source tile while
@@ -390,9 +392,10 @@ python -m pip install -e '.[test]'
 pytest -q
 ```
 
-The tests include a Zarr-python integration test (construct real Zarr v2 tile
-arrays, then read the result through the v3 Store interface), geometry and
-blend tests, multiscale metadata, edge padding, gzip and HTTP range support.
+The tests construct real Zarr v2 and sharded, Blosc-compressed Zarr v3 tile
+arrays (including a mixed-format mosaic), then read the result through the v3
+Store interface. They also cover geometry and blending, multiscale metadata,
+edge padding, gzip and HTTP range support.
 
 This is an initial implementation: verify on a *small* real MesoSPIM dataset
 and inspect the seams/orientation before serving large whole-brain volumes.

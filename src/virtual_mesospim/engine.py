@@ -106,7 +106,7 @@ class Level:
 
 
 class VirtualMosaic:
-    """Reads existing OME-Zarr v2 arrays and presents a Zarr v3 key namespace.
+    """Reads OME-Zarr 0.4/v2 or 0.5/v3 tiles as a Zarr v3 key namespace.
 
     The optional ``groups`` argument is for embedding/injection in tests.
     Normally the groups are opened from the configured source paths in r mode.
@@ -119,25 +119,35 @@ class VirtualMosaic:
             groups = []
             for path in config.tiles:
                 try:
-                    try:
-                        groups.append(zarr.open_group(str(path), mode="r", zarr_format=2))
-                    except TypeError:
-                        # Zarr-Python 2 has no zarr_format argument; it reads v2 natively.
-                        groups.append(zarr.open_group(str(path), mode="r"))
+                    # Zarr-Python 3 detects either format; Zarr-Python 2 reads v2.
+                    groups.append(zarr.open_group(str(path), mode="r"))
                 except Exception as exc:
-                    raise ValueError(f"Cannot open tile as a Zarr v2 group: {path}") from exc
+                    raise ValueError(f"Cannot open tile as a Zarr group: {path}") from exc
         if len(groups) != len(config.tiles):
             raise ValueError("Number of source groups does not match configured tiles")
 
         source_specs: list[tuple[Any, list, list, dict]] = []
         for i, group in enumerate(groups):
             root_attrs = dict(group.attrs)
-            mss = root_attrs.get("multiscales")
+            zarr_format = getattr(getattr(group, "metadata", None), "zarr_format", None)
+            if zarr_format is None:  # Zarr-Python 2 and injected test groups
+                zarr_format = 3 if "ome" in root_attrs else 2
+            if zarr_format == 3:
+                source_attrs = root_attrs.get("ome")
+                if not isinstance(source_attrs, dict) or source_attrs.get("version") != "0.5":
+                    raise ValueError(f"Tile {i} needs OME-Zarr 0.5 metadata in attributes.ome")
+            elif zarr_format == 2:
+                source_attrs = root_attrs
+            else:
+                raise ValueError(f"Tile {i} has unsupported Zarr format {zarr_format!r}")
+            mss = source_attrs.get("multiscales")
             if not isinstance(mss, list) or len(mss) != 1:
-                raise ValueError(f"Tile {i} needs exactly one OME-Zarr 0.4 multiscales entry")
+                raise ValueError(f"Tile {i} needs exactly one OME-Zarr multiscales entry")
             ms = mss[0]
-            if ms.get("version", "0.4") != "0.4":
-                raise ValueError(f"Tile {i} is not OME-Zarr 0.4 (version={ms.get('version')!r})")
+            expected_version = "0.5" if zarr_format == 3 else "0.4"
+            if ms.get("version", expected_version) != expected_version:
+                raise ValueError(f"Tile {i} is not OME-Zarr {expected_version} "
+                                 f"(version={ms.get('version')!r})")
             axes, names = _get_axes(ms)
             if not ms.get("datasets"):
                 raise ValueError(f"Tile {i} multiscales.datasets is empty")
@@ -146,7 +156,11 @@ class VirtualMosaic:
                 raise ValueError("Group-level coordinateTransformations are not supported in v0.1")
             dsets = ms["datasets"]
             arrays = [group[d["path"]] for d in dsets]
-            source_specs.append((arrays, dsets, axes, root_attrs))
+            if zarr_format == 3:
+                for k, source in enumerate(arrays):
+                    if list(source.metadata.dimension_names or ()) != names:
+                        raise ValueError(f"Tile {i}, level {k}: dimension_names differ from OME axes")
+            source_specs.append((arrays, dsets, axes, source_attrs))
             if i == 0:
                 self.axes, self.axis_names = axes, names
             elif names != self.axis_names or axes != self.axes:

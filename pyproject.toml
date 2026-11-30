@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mesospim-virtual-zarr"
 version = "0.1.0"
-description = "Read-only, on-demand OME-Zarr 0.5 (Zarr v3) mosaic from OME-Zarr 0.4 (Zarr v2) tiles"
+description = "Read-only, on-demand OME-Zarr 0.5 (Zarr v3) mosaic from OME-Zarr 0.4/v2 or 0.5/v3 tiles"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
