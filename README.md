@@ -250,7 +250,8 @@ Run from the Python environment containing this package and **PyImarisWriter**
 
 ```bash
 mesospim-virtual-zarr-to-ims my_mosaic.json stitched.ims \
-  --reader-threads 8 --writer-threads 16 --max-prefetched-blocks 16
+  --reader-threads 8 --writer-threads 16 --max-prefetched-blocks 16 \
+  --source-cache-gib 4
 ```
 
 The input is the same JSON manifest used for Neuroglancer. A manifest with a
@@ -284,12 +285,16 @@ completion. The exporter refuses to replace an existing `.ims`, but removes
 an incomplete `.ims.part` from a previous attempt before retrying and cleans
 up partial output if a run fails.
 
-Each read may decompress an entire **source** Zarr chunk, even if the requested
-output block is much smaller. For source chunks of `256×1500×1500 uint16`,
-that is about 1.07 GiB per concurrent reader; start with
-`--reader-threads 1 --max-prefetched-blocks 2` to limit memory use. Very large
-source chunks may also make the export slow because neighboring output blocks
-can decode the same source chunk repeatedly.
+For local Zarr v2 tiles with Blosc-compressed, C-ordered `uint16` ZYX arrays,
+export partially decompresses Z slabs from source chunks and shares them across
+nearby output blocks. This avoids repeatedly decoding a source chunk of, for
+example, `256×1500×1500 uint16` (1.07 GiB) to produce `32×256×256` output
+blocks. `--source-cache-gib` bounds retained decoded slabs (default 4 GiB);
+parallel reads and PyImarisWriter use additional memory. Export logs slab cache
+hits, read/compositing time, `CopyBlock` time and `Finish` time. Other source
+formats use the normal Zarr reader, which may still decompress an entire source
+chunk per output block. For those sources with large chunks, start with
+`--reader-threads 1 --max-prefetched-blocks 2` to limit memory use.
 
 ## 6. Positioning rules
 

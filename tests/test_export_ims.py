@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from conftest import FakeArray, build, make_groups
+from virtual_mesospim import MosaicConfig, VirtualMosaic
 from virtual_mesospim import export_ims
+from virtual_mesospim.export_source import BloscSlabReader
 
 
 class FakeWriter:
@@ -245,3 +247,45 @@ def test_color_parser():
     for color in ("1,0", "0,1,nan", "1.2,0,0"):
         with pytest.raises(argparse.ArgumentTypeError):
             export_ims._parse_color(color)
+
+
+def test_local_blosc_export_matches_normal_compositing(tmp_path, fake_writer, monkeypatch):
+    zarr = pytest.importorskip("zarr")
+    if int(zarr.__version__.split(".")[0]) != 2:
+        pytest.skip("The partial reader is specific to Zarr-Python 2 DirectoryStore")
+    from numcodecs import Blosc
+
+    paths = []
+    for index in range(4):
+        path = tmp_path / f"Tile{index}.ome.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        values = np.arange(3 * 5 * 5, dtype="uint16").reshape((3, 5, 5)) + index * 100
+        root.create_dataset("0", data=values, chunks=(2, 3, 3),
+                            compressor=Blosc(cname="zstd", shuffle=Blosc.BITSHUFFLE))
+        root.attrs["multiscales"] = [{"version": "0.4", "axes": [
+            {"name": axis, "type": "space", "unit": "micrometer"} for axis in "zyx"
+        ], "datasets": [{"path": "0", "coordinateTransformations": [
+            {"type": "scale", "scale": [2, 1.5, 1]}
+        ]}]}]
+        paths.append(path)
+    mosaic = VirtualMosaic(MosaicConfig(
+        tiles=tuple(paths), rows=2, cols=2, positions_zyx=((0, 0, 0), (0, 3, 0),
+                                                            (0, 0, 3), (0, 3, 3)),
+        chunk_shape_zyx=(2, 4, 4), overlap_yx=(0.4, 0.4), blend="feather",
+        flip_x=True, gains=(1, 1.5, 0.6, 1),
+    ))
+    loads = []
+    original_load = BloscSlabReader._load
+
+    def counted_load(self, source, indices, slab_z):
+        loads.append((source.path, indices, slab_z))
+        return original_load(self, source, indices, slab_z)
+
+    monkeypatch.setattr(BloscSlabReader, "_load", counted_load)
+    export_ims.export_mosaics_to_ims([mosaic], tmp_path / "fast.ims",
+                                     reader_threads=2, max_prefetched_blocks=2)
+    assert loads
+    writer = fake_writer.last
+    for index, block in writer.blocks.items():
+        expected = mosaic.compose_chunk(0, (index.z, index.y, index.x))
+        np.testing.assert_array_equal(block, expected)

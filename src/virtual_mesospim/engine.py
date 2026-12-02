@@ -22,7 +22,7 @@ import gzip
 import json
 import math
 import re
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -349,7 +349,9 @@ class VirtualMosaic:
             return gzip.compress(raw, compresslevel=self.config.gzip_level, mtime=0)
         return raw
 
-    def compose_chunk(self, level_index: int, coords: tuple[int, ...]) -> np.ndarray:
+    def compose_chunk(self, level_index: int, coords: tuple[int, ...], *,
+                      read_patch: Callable[[Any, tuple[slice, ...]], np.ndarray] | None = None
+                      ) -> np.ndarray:
         """Produce one full, zero-padded Zarr v3 chunk with no writes to disk."""
         if not 0 <= level_index < len(self.levels):
             raise IndexError(level_index)
@@ -365,20 +367,28 @@ class VirtualMosaic:
         # Request end is clipped to the valid mosaic extent; outside remains fill 0.
         out_end = tuple(min(a + b, n) for a, b, n in zip(out_start, level.chunk_shape, level.shape))
         blend = self.config.blend
-        if blend == "feather":
-            accum = np.zeros(level.chunk_shape, dtype=np.float64)
-            weight_sum = np.zeros(level.chunk_shape, dtype=np.float64)
-        else:
-            covered = np.zeros(level.chunk_shape, dtype=bool) if blend == "first" else None
-
+        intersections = []
         for tile_index, (origin, source) in enumerate(zip(level.origins_zyx, level.sources)):
             tile_shape_i = level.tile_shapes[tile_index]
             tile_start = (0,) * (self.ndim - 3) + origin
             tile_end = tuple(tile_start[d] + tile_shape_i[d] for d in range(self.ndim))
             intersection_start = tuple(max(out_start[d], tile_start[d]) for d in range(self.ndim))
             intersection_end = tuple(min(out_end[d], tile_end[d]) for d in range(self.ndim))
-            if any(b <= a for a, b in zip(intersection_start, intersection_end)):
-                continue
+            if all(b > a for a, b in zip(intersection_start, intersection_end)):
+                intersections.append((tile_index, source, tile_shape_i, tile_start,
+                                      intersection_start, intersection_end))
+        # A single tile normalizes its own feather weights away. Avoid the two
+        # float64 image buffers and per-pixel arithmetic for this common case.
+        direct = (blend == "feather" and len(intersections) <= 1 and
+                  (not intersections or self.gains is None or
+                   self.gains[intersections[0][0]] == 1.0))
+        if blend == "feather" and not direct:
+            accum = np.zeros(level.chunk_shape, dtype=np.float64)
+            weight_sum = np.zeros(level.chunk_shape, dtype=np.float64)
+        else:
+            covered = np.zeros(level.chunk_shape, dtype=bool) if blend == "first" else None
+
+        for tile_index, source, tile_shape_i, tile_start, intersection_start, intersection_end in intersections:
             out_slice = tuple(slice(a - os, b - os) for a, b, os in
                               zip(intersection_start, intersection_end, out_start))
             src_slice = tuple(slice(a - ts, b - ts) for a, b, ts in
@@ -391,7 +401,8 @@ class VirtualMosaic:
                 if flipped:
                     read_slice[axis] = slice(tile_shape_i[axis] - src_slice[axis].stop,
                                              tile_shape_i[axis] - src_slice[axis].start)
-            patch = np.asarray(source[tuple(read_slice)])
+            patch = np.asarray(read_patch(source, tuple(read_slice)) if read_patch is not None
+                               else source[tuple(read_slice)])
             if self.config.flip_y:
                 patch = np.flip(patch, axis=-2)
             if self.config.flip_x:
@@ -408,7 +419,7 @@ class VirtualMosaic:
                     else:
                         patch = _quantize(patch.astype(np.float64) * gain, self.dtype)
 
-            if blend == "last":
+            if direct or blend == "last":
                 out[out_slice] = patch
             elif blend == "first":
                 covered_piece = covered[out_slice]
@@ -436,7 +447,7 @@ class VirtualMosaic:
                 accum[out_slice] += patch.astype(np.float64, copy=False) * weights
                 weight_sum[out_slice] += weights
 
-        if blend == "feather":
+        if blend == "feather" and not direct:
             mask = weight_sum > 0
             if self.dtype.kind in "iu":
                 values = np.rint(accum[mask] / weight_sum[mask])

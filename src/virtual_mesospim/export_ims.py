@@ -19,6 +19,7 @@ import numpy as np
 
 from .config import color_to_rgb, load_mosaic_configs
 from .engine import VirtualMosaic
+from .export_source import BloscSlabReader
 
 
 DEFAULT_CHANNEL_COLORS = (
@@ -130,14 +131,17 @@ def _prepare_channels(mosaics: list[VirtualMosaic], level: int, time_index: int,
 
 
 def _read_block(channel: _Channel, level: int, time_index: int,
-                bz: int, by: int, bx: int) -> np.ndarray:
+                bz: int, by: int, bx: int,
+                reader: BloscSlabReader) -> tuple[np.ndarray, float]:
+    start = time.perf_counter()
     names = channel.mosaic.axis_names
     coords = ((time_index,) if "t" in names else ()) + (
         (channel.source_index,) if "c" in names else ()
     ) + (bz, by, bx)
     # compose_chunk returns full, zero-padded virtual chunks, including at edges.
-    chunk = channel.mosaic.compose_chunk(level, coords)
-    return np.ascontiguousarray(chunk.reshape(chunk.shape[-3:]), dtype=np.uint16)
+    chunk = channel.mosaic.compose_chunk(level, coords, read_patch=reader.read)
+    return (np.ascontiguousarray(chunk.reshape(chunk.shape[-3:]), dtype=np.uint16),
+            time.perf_counter() - start)
 
 
 def export_mosaics_to_ims(
@@ -148,10 +152,13 @@ def export_mosaics_to_ims(
     channel_colors: list[tuple[float, float, float]] | None = None,
     reader_threads: int = 16, writer_threads: int = 16,
     max_prefetched_blocks: int = 32,
+    source_cache_gib: float = 4.0,
 ) -> Path:
     """Write all mosaic channels into one IMS, with bounded in-flight blocks."""
     if min(reader_threads, writer_threads, max_prefetched_blocks) < 1:
         raise ValueError("Thread and prefetch counts must be positive")
+    if not math.isfinite(source_cache_gib) or not 0 <= source_cache_gib <= 64:
+        raise ValueError("source_cache_gib must be between 0 and 64")
     channels, (depth, height, width), (block_z, block_y, block_x), voxel_size = (
         _prepare_channels(mosaics, level, time_index, channel_names, channel_colors,
                           voxel_size_zyx_um)
@@ -191,6 +198,9 @@ def export_mosaics_to_ims(
     _log(f"Output shape CZYX: {len(channels)}, {depth}, {height}, {width}")
     _log(f"Writer block ZYX: {block_z}, {block_y}, {block_x}; {expected_blocks} blocks")
     _log(f"Channels: {[ch.name for ch in channels]}; voxel size ZYX (µm): {voxel_size}")
+    reader = BloscSlabReader(block_z, int(source_cache_gib * 1024**3))
+    fast_sources = sum(reader.supports(source) for ch in channels for source in ch.mosaic.levels[level].sources)
+    _log(f"Partial Blosc reads: {fast_sources} source tiles; Z slab cache: {source_cache_gib:g} GiB")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if working_path.exists():
         _log(f"Removing incomplete output from a previous run: {working_path}")
@@ -214,29 +224,39 @@ def export_mosaics_to_ims(
                     c, bz, by, bx = next(coordinates)
                 except StopIteration:
                     return False
-                pending[executor.submit(_read_block, channels[c], level, time_index, bz, by, bx)] = (c, bz, by, bx)
+                pending[executor.submit(_read_block, channels[c], level, time_index, bz, by, bx, reader)] = (c, bz, by, bx)
                 return True
 
             for _ in range(max_prefetched_blocks):
                 if not submit_one():
                     break
             copied = 0
+            read_seconds = 0.0
+            copy_seconds = 0.0
             while pending:
                 completed, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in completed:
                     c, bz, by, bx = pending.pop(future)
                     try:
-                        block = future.result()
+                        block, read_elapsed = future.result()
                     except Exception as exc:
                         raise RuntimeError(f"Failed composing channel={c}, bz={bz}, by={by}, bx={bx}") from exc
                     block_index = PW.ImageSize(x=bx, y=by, z=bz, c=c, t=0)
                     if not converter.NeedCopyBlock(block_index):
                         raise RuntimeError(f"Writer rejected channel={c}, bz={bz}, by={by}, bx={bx}")
+                    copy_start = time.perf_counter()
                     converter.CopyBlock(block, block_index)
+                    copy_seconds += time.perf_counter() - copy_start
+                    read_seconds += read_elapsed
                     copied += 1
                     if copied == 1 or copied % 50 == 0 or copied == expected_blocks:
-                        _log(f"Copied {copied}/{expected_blocks} blocks in {time.perf_counter() - start:.1f}s")
+                        _log(f"Copied {copied}/{expected_blocks} in {time.perf_counter() - start:.1f}s; "
+                             f"mean read/compose={read_seconds/copied:.3f}s; "
+                             f"mean CopyBlock={copy_seconds/copied:.3f}s")
                     submit_one()
+
+        loads, hits, cache_gib = reader.stats()
+        _log(f"Source slab loads={loads}, cache hits={hits}, retained={cache_gib:.2f} GiB")
 
         voxel_z, voxel_y, voxel_x = voxel_size
         extents = PW.ImageExtents(0.0, 0.0, 0.0,
@@ -249,7 +269,9 @@ def export_mosaics_to_ims(
             color_info.set_base_color(PW.Color(*channel.color, 1.0))
             color_infos.append(color_info)
         _log("Calling Finish()")
+        finish_start = time.perf_counter()
         converter.Finish(extents, parameters, [datetime.now()], color_infos, True)
+        _log(f"Finish() took {time.perf_counter() - finish_start:.1f}s")
         finished = True
     finally:
         try:
@@ -299,11 +321,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--reader-threads", type=int, default=16)
     parser.add_argument("--writer-threads", type=int, default=16)
     parser.add_argument("--max-prefetched-blocks", type=int, default=32)
+    parser.add_argument("--source-cache-gib", type=float, default=4.0,
+                        help="Maximum RAM for decoded source Z slabs (local Zarr v2 Blosc tiles)")
     args = parser.parse_args(argv)
     if args.level < 0 or args.time_index < 0:
         parser.error("--level and --time-index must be non-negative")
     if min(args.reader_threads, args.writer_threads, args.max_prefetched_blocks) < 1:
         parser.error("Thread and prefetch counts must be positive")
+    if not math.isfinite(args.source_cache_gib) or not 0 <= args.source_cache_gib <= 64:
+        parser.error("--source-cache-gib must be between 0 and 64")
     if args.voxel_size_zyx_um is not None and any(
         not math.isfinite(v) or v <= 0 for v in args.voxel_size_zyx_um
     ):
@@ -314,6 +340,7 @@ def main(argv: list[str] | None = None) -> None:
         channel_names=args.channel_names, channel_colors=args.channel_colors,
         reader_threads=args.reader_threads, writer_threads=args.writer_threads,
         max_prefetched_blocks=args.max_prefetched_blocks,
+        source_cache_gib=args.source_cache_gib,
     )
 
 
