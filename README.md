@@ -290,11 +290,16 @@ export partially decompresses Z slabs from source chunks and shares them across
 nearby output blocks. This avoids repeatedly decoding a source chunk of, for
 example, `256×1500×1500 uint16` (1.07 GiB) to produce `32×256×256` output
 blocks. `--source-cache-gib` bounds retained decoded slabs (default 4 GiB);
-parallel reads and PyImarisWriter use additional memory. Export logs slab cache
-hits, read/compositing time, `CopyBlock` time and `Finish` time. Other source
-formats use the normal Zarr reader, which may still decompress an entire source
-chunk per output block. For those sources with large chunks, start with
-`--reader-threads 1 --max-prefetched-blocks 2` to limit memory use.
+with Zarr-Python 3, the same limit also applies to cached Z slabs within
+**logical** chunks of Zarr v3 (including sharded tiles) and v2 tiles in
+mixed-format mosaics. The sharded reader requests logical-chunk slabs, not
+whole shards.
+Parallel reads and PyImarisWriter use additional memory. Export logs cache
+hits, read/compositing time, `CopyBlock` time and `Finish` time. Unsupported
+source layouts use the normal Zarr reader; for large source chunks, start with
+`--reader-threads 1 --max-prefetched-blocks 2` to limit memory use. To export
+v3 tiles, use a Zarr-3-capable Python interpreter and make the native
+PyImarisWriter library available before NumPy/Zarr is imported.
 
 ## 6. Positioning rules
 

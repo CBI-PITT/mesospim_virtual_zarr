@@ -199,8 +199,12 @@ def export_mosaics_to_ims(
     _log(f"Writer block ZYX: {block_z}, {block_y}, {block_x}; {expected_blocks} blocks")
     _log(f"Channels: {[ch.name for ch in channels]}; voxel size ZYX (µm): {voxel_size}")
     reader = BloscSlabReader(block_z, int(source_cache_gib * 1024**3))
-    fast_sources = sum(reader.supports(source) for ch in channels for source in ch.mosaic.levels[level].sources)
-    _log(f"Partial Blosc reads: {fast_sources} source tiles; Z slab cache: {source_cache_gib:g} GiB")
+    sources = [source for ch in channels for source in ch.mosaic.levels[level].sources]
+    partial_sources = sum(reader.supports(source) for source in sources)
+    cached_sources = sum(reader.supports_chunks(source) and not reader.supports(source)
+                         for source in sources)
+    _log(f"Partial Blosc tiles: {partial_sources}; cached logical-chunk tiles: {cached_sources}; "
+         f"decoded source cache: {source_cache_gib:g} GiB")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if working_path.exists():
         _log(f"Removing incomplete output from a previous run: {working_path}")
@@ -322,7 +326,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--writer-threads", type=int, default=16)
     parser.add_argument("--max-prefetched-blocks", type=int, default=32)
     parser.add_argument("--source-cache-gib", type=float, default=4.0,
-                        help="Maximum RAM for decoded source Z slabs (local Zarr v2 Blosc tiles)")
+                        help="Maximum RAM retained for decoded source Z slabs")
     args = parser.parse_args(argv)
     if args.level < 0 or args.time_index < 0:
         parser.error("--level and --time-index must be non-negative")

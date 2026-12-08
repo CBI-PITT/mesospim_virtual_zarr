@@ -1,7 +1,8 @@
-"""Bounded, export-only reads of local Zarr v2 Blosc source tiles.
+"""Bounded, export-only reads of Zarr v2 and v3 source tiles.
 
-Zarr's small slice reads decode an entire source chunk. MesoSPIM's source
-chunks can be hundreds of MiB, so keep a few decompressed Z slabs instead.
+Small Zarr v2 slice reads decode an entire source chunk. MesoSPIM's source
+chunks can be hundreds of MiB. Use partial Blosc decompression for local v2
+tiles and cache Z slabs inside logical chunks for Zarr-Python 3 (including shards).
 Other stores and codecs continue to use the normal Zarr reader.
 """
 from __future__ import annotations
@@ -49,7 +50,26 @@ class BloscSlabReader:
                 and source.fill_value == 0 and source.dtype == np.dtype("<u2")
                 and source.dtype.isnative and source._dimension_separator in ("/", "."))
 
+    @staticmethod
+    def supports_chunks(source: Any) -> bool:
+        """Zarr 3 can decode part of a logical chunk inside a larger shard."""
+        metadata = getattr(source, "metadata", None)
+        return (getattr(metadata, "zarr_format", None) in (2, 3)
+                and getattr(source, "ndim", 0) == 3
+                and source.dtype == np.dtype("uint16")
+                and len(source.chunks) == 3)
+
     def _load(self, source: Any, indices: tuple[int, int, int], slab_z: int) -> np.ndarray:
+        if not self.supports(source):
+            # source.blocks selects a whole shard in Zarr 3. Request a Z slab
+            # inside the logical chunk, not the entire (possibly huge) chunk.
+            starts = tuple(i * chunk for i, chunk in zip(indices, source.chunks))
+            selection = (slice(starts[0] + slab_z,
+                               min(starts[0] + slab_z + self.slab_depth,
+                                   starts[0] + source.chunks[0], source.shape[0])),
+                         slice(starts[1], min(starts[1] + source.chunks[1], source.shape[1])),
+                         slice(starts[2], min(starts[2] + source.chunks[2], source.shape[2])))
+            return np.asarray(source[selection])
         chunks = source.chunks
         valid = tuple(min(chunks[d], source.shape[d] - indices[d] * chunks[d]) for d in range(3))
         path = Path(source.store.path) / source._chunk_key(indices)
@@ -106,7 +126,7 @@ class BloscSlabReader:
         return slab
 
     def read(self, source: Any, selection: tuple[slice, ...]) -> np.ndarray:
-        if not self.supports(source):
+        if not self.supports(source) and not self.supports_chunks(source):
             return np.asarray(source[selection])
         starts = tuple(s.start for s in selection)
         ends = tuple(s.stop for s in selection)

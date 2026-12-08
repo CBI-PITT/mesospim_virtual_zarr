@@ -49,3 +49,36 @@ def test_missing_local_blosc_chunk_reads_as_fill_value(tmp_path):
     reader = BloscSlabReader(slab_depth=2, cache_bytes=1024 * 1024)
     np.testing.assert_array_equal(reader.read(source, (slice(3, 5),) * 3),
                                   np.zeros((2, 2, 2), dtype="uint16"))
+
+
+@pytest.mark.parametrize("zarr_format,sharded", [(3, True), (3, False), (2, False)])
+def test_zarr3_logical_chunk_cache_matches_source(tmp_path, zarr_format, sharded):
+    zarr = pytest.importorskip("zarr")
+    if int(zarr.__version__.split(".")[0]) < 3:
+        pytest.skip("Zarr-Python 3 is required for the logical-chunk reader")
+    from zarr.codecs import BloscCodec
+
+    data = np.arange(9 * 10 * 11, dtype="uint16").reshape((9, 10, 11))
+    group = zarr.open_group(str(tmp_path / "tile.ome.zarr"), mode="w", zarr_format=zarr_format)
+    options = {"shards": (8, 8, 8), "compressors": BloscCodec(shuffle="bitshuffle")}
+    if zarr_format == 2:
+        options = {}
+    elif not sharded:
+        options.pop("shards")
+    source = group.create_array("0", data=data, chunks=(4, 4, 4), **options)
+    reader = BloscSlabReader(slab_depth=2, cache_bytes=1024 * 1024)
+    assert not reader.supports(source)
+    assert reader.supports_chunks(source)
+
+    first = (slice(0, 2), slice(0, 2), slice(0, 2))
+    again = (slice(0, 2), slice(0, 2), slice(2, 4))
+    adjacent = (slice(0, 2), slice(0, 2), slice(4, 6))
+    for selection in (first, again, adjacent):
+        np.testing.assert_array_equal(reader.read(source, selection), data[selection])
+    assert reader.loads == 2
+    selection = (slice(3, 9), slice(3, 10), slice(3, 11))
+    np.testing.assert_array_equal(reader.read(source, selection), data[selection])
+    assert reader.hits >= 1
+    bounded = BloscSlabReader(slab_depth=2, cache_bytes=32)
+    np.testing.assert_array_equal(bounded.read(source, (slice(1, 7),) * 3), data[1:7, 1:7, 1:7])
+    assert bounded.stats()[2] * 1024**3 <= 32

@@ -289,3 +289,46 @@ def test_local_blosc_export_matches_normal_compositing(tmp_path, fake_writer, mo
     for index, block in writer.blocks.items():
         expected = mosaic.compose_chunk(0, (index.z, index.y, index.x))
         np.testing.assert_array_equal(block, expected)
+
+
+def test_sharded_zarr3_export_matches_normal_compositing(tmp_path, fake_writer, monkeypatch):
+    zarr = pytest.importorskip("zarr")
+    if int(zarr.__version__.split(".")[0]) < 3:
+        pytest.skip("Sharded Zarr v3 tiles require Zarr-Python 3")
+    from zarr.codecs import BloscCodec
+
+    paths = []
+    for index in range(4):
+        path = tmp_path / f"Tile{index}.ome.zarr"
+        group = zarr.open_group(str(path), mode="w", zarr_format=3)
+        values = np.arange(5 * 5 * 5, dtype="uint16").reshape((5, 5, 5)) + index * 100
+        group.create_array("0", data=values, chunks=(2, 2, 2), shards=(4, 4, 4),
+                           compressors=BloscCodec(shuffle="bitshuffle"),
+                           dimension_names=list("zyx"))
+        group.attrs["ome"] = {"version": "0.5", "multiscales": [{
+            "axes": [{"name": axis, "type": "space", "unit": "micrometer"} for axis in "zyx"],
+            "datasets": [{"path": "0", "coordinateTransformations": [
+                {"type": "scale", "scale": [2, 1.5, 1]},
+                {"type": "translation", "translation": [0, 0, 0]},
+            ]}],
+        }]}
+        paths.append(path)
+    mosaic = VirtualMosaic(MosaicConfig(
+        tiles=tuple(paths), rows=2, cols=2,
+        positions_zyx=((0, 0, 0), (0, 3, 0), (0, 0, 3), (0, 3, 3)),
+        chunk_shape_zyx=(2, 4, 4), overlap_yx=(0.4, 0.4), blend="feather",
+        flip_y=True, gains=(1, 1.5, 0.6, 1),
+    ))
+    loads = []
+    original_load = BloscSlabReader._load
+
+    def counted_load(self, source, indices, slab_z):
+        loads.append(slab_z)
+        return original_load(self, source, indices, slab_z)
+
+    monkeypatch.setattr(BloscSlabReader, "_load", counted_load)
+    export_ims.export_mosaics_to_ims([mosaic], tmp_path / "sharded.ims",
+                                     reader_threads=2, max_prefetched_blocks=2)
+    assert loads and all(0 <= slab_z < 2 for slab_z in loads)
+    for index, block in fake_writer.last.blocks.items():
+        np.testing.assert_array_equal(block, mosaic.compose_chunk(0, (index.z, index.y, index.x)))
